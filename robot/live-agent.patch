@@ -1,0 +1,128 @@
+--- live-agent-original/session.py	2026-12-09 14:21:04.254036801 +0400
++++ live-agent-patched/session.py	2026-12-09 14:22:48.535863117 +0400
+@@ -65,8 +65,10 @@
+     """
+ 
+     def __init__(self, connect, speaker, tools, *, types, microphone=None,
+-                 listen_while_speaking: bool = True, barge_in_on_speech: bool = True):
++                 listen_while_speaking: bool = True, barge_in_on_speech: bool = True,
++                 feed=None):
+         self.connect = connect
++        self.feed = feed  # the dashboard (dashboard_feed.DashboardFeed), if any
+         self.speaker = speaker
+         self.tools = tools
+         self.types = types
+@@ -124,6 +126,7 @@
+         self.loop = asyncio.get_running_loop()
+         self.audio_in = asyncio.Queue(maxsize=200)
+         config = build_config(self.types, self.tools.declarations(), system_instruction)
++        self._feed("status", "connecting")
+         log.info("[LIVE] Connecting to %s ...", settings.GEMINI_MODEL)
+         # Without a deadline a hung connect looks exactly like a working, silent
+         # session: no error, no audio, nothing to see in the log.
+@@ -132,6 +135,7 @@
+         try:
+             self.session = session
+             log.info("[LIVE] Gemini session open; listening.")
++            self._feed("status", "ready")
+             sender = asyncio.create_task(self._send_audio(), name="live-send")
+             receiver = asyncio.create_task(self._receive(), name="live-receive")
+             stopper = asyncio.create_task(self._stopped.wait(), name="live-stop")
+@@ -155,6 +159,7 @@
+                     with contextlib.suppress(asyncio.CancelledError, Exception):
+                         await task
+                 self.session = None
++                self._feed("status", "offline" if self._stopped.is_set() else "reconnecting")
+         finally:
+             with contextlib.suppress(Exception):
+                 await connection.__aexit__(None, None, None)
+@@ -263,6 +268,7 @@
+             # Report the half-finished sentence: what the visitor cut off is
+             # usually why they cut it off.
+             self._report("interrupted after")
++            self._feed("interrupted")
+             log.info("[LIVE] Visitor interrupted; stopping speech.")
+             self.speaker.interrupt()
+             self.speaking = False
+@@ -273,6 +279,7 @@
+         if heard.strip():
+             self._report_said()  # the robot's last line before the visitor's next one
+         self._heard += heard
++        self._feed("heard", heard)
+         if heard.strip():
+             self._face("visitor_spoke")
+             self._visitor_spoke()
+@@ -280,6 +287,7 @@
+         if said and self._said_report is not None and self._said and not (self._said[-1].isspace() or said[0].isspace()):
+             said = " " + said  # the next turn's first word, after "I'll take you there."
+         self._said += said
++        self._feed("said", said)
+         if said and self._said_report is not None:
+             # A fragment after turn_complete belongs to the line just finished.
+             self._report_said_soon()
+@@ -354,6 +362,16 @@
+         said, self._said = self._said.strip(), ""
+         if said:
+             log.info("[VOICE] Robot %s: %s", verb, said)
++            self._feed("line_finished")
++
++    def _feed(self, event: str, *args) -> None:
++        """Pass one event to the dashboard feed. It must never stop the conversation."""
++        if self.feed is None:
++            return
++        try:
++            getattr(self.feed, event)(*args)
++        except Exception:
++            log.debug("[LIVE] Dashboard feed failed on %s", event, exc_info=True)
+ 
+     # -- tool calls ----------------------------------------------------------
+ 
+@@ -367,6 +385,7 @@
+         name = function_call.name
+         arguments = dict(getattr(function_call, "args", None) or {})
+         log.info("[TOOL] %s(%s)", name, ", ".join(f"{k}={v!r}" for k, v in arguments.items()))
++        self._feed("tool_started", name, arguments)
+         loop = asyncio.get_running_loop()
+         try:
+             result = await asyncio.wait_for(
+@@ -380,6 +399,7 @@
+             log.exception("[TOOL] %s crashed", name)
+             result = {"error": f"{type(error).__name__}: {error}"}
+         log.info("[TOOL] %s -> %s", name, result)
++        self._feed("tool_finished", name, result)
+         await self._respond(function_call, result)
+ 
+     async def _respond(self, function_call, result: dict) -> None:
+--- live-agent-original/service.py	2026-12-09 14:21:04.273037514 +0400
++++ live-agent-patched/service.py	2026-12-09 14:22:48.535863117 +0400
+@@ -267,6 +267,7 @@
+     from realman_agent.Final_Agent.service import camera_queries, map_links, pointing_names
+ 
+     from .knowledge import load as load_knowledge_base
++    from .dashboard_feed import make_ros_feed
+     from .prompt import system_instruction
+     from .session import LiveSession
+ 
+@@ -312,11 +313,13 @@
+ 
+     client = genai.Client(api_key=api_key)
+     log.info("[LIVE] Gemini client created.")
++    feed = make_ros_feed()
+     live = LiveSession(
+         lambda config: client.aio.live.connect(model=settings.GEMINI_MODEL, config=config),
+         speaker, tools, types=types, microphone=microphone,
+         listen_while_speaking=settings.LISTEN_WHILE_SPEAKING,
+         barge_in_on_speech=settings.BARGE_IN_ON_SPEECH,
++        feed=feed,
+     )
+     microphone.sink = live.submit_audio
+     # Someone standing in the way of a drive: Gemini asks them to move, in its own
+@@ -336,6 +339,8 @@
+     try:
+         asyncio.run(_serve(live, instruction))
+     finally:
++        if feed is not None:
++            feed.status("offline")
+         _shut_down(tracker, subscriber, microphone, speaker)
+ 
+ 

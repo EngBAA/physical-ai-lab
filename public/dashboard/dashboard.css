@@ -83,3 +83,5 @@ dialog .remember-device input{display:inline-block;width:17px;height:17px;margin
 :root[data-view=chat] .summary-title{font-size:12px}
 :root[data-view=chat] .summary-value{font-size:clamp(18px,2.2vw,24px)}
 :root[data-view=chat] .summary-hint{font-size:14px}
+dialog code{font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--ink)}
+.form-note-inline{color:var(--muted)}

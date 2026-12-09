@@ -12,6 +12,77 @@ const savedConnectionKey = 'masar-dashboard-connection-v1';
 const rememberDuration = 30 * 24 * 60 * 60 * 1000;
 let rememberConnection = false, credentialVerified = false, restoredEndpoint = '';
 
+// Two feeds give the same snapshot: the dashboard server (…/ws, token) or a
+// rosbridge WebSocket (e.g. ws://robot:9090), from whose topics it is built here.
+const isRosEndpoint = (href) => { try { return new URL(href).pathname !== '/ws'; } catch { return false; } };
+let rosMode = false, ros = null;
+const rosTopics = [
+  // [topic, type, minimum milliseconds between messages]
+  ['/robot/pose', 'geometry_msgs/PoseStamped', 200],
+  ['/boya/state', 'std_msgs/String', 0],
+  ['/robot_audio/playing', 'std_msgs/Bool', 0],
+  ['/navigation_feedback', 'std_msgs/String', 1000],
+  ['/live/status', 'std_msgs/String', 0],
+  ['/live/conversation', 'std_msgs/String', 0],
+];
+const maxRosTurns = 30, agentStatusTimeout = 7000;
+function parseJson(text) { try { return JSON.parse(text); } catch { return null; } }
+function rosTurn(raw, previous) {
+  if (!raw || typeof raw.id !== 'string' || !raw.id) return null;
+  const text = (value) => typeof value === 'string' ? value : undefined;
+  const names = (value) => Array.isArray(value) ? value.filter(v => typeof v === 'string') : undefined;
+  const turn = {...previous, id: raw.id};
+  if (Number.isFinite(raw.at)) turn.at = raw.at;
+  for (const key of ['question', 'answer', 'state']) if (text(raw[key]) !== undefined) turn[key] = raw[key];
+  for (const key of ['targets', 'route']) if (names(raw[key])) turn[key] = names(raw[key]);
+  if (Array.isArray(raw.steps)) turn.steps = raw.steps.filter(s => s && typeof s.label === 'string')
+    .map(s => ({kind: String(s.kind || 'step'), label: s.label, nodes: names(s.nodes) || []}));
+  turn.at ??= Date.now() / 1000;
+  return turn;
+}
+function handleRos(message) {
+  if (message.op === 'status' && message.level === 'error') { errorText(`ROS bridge: ${message.msg}`); return; }
+  if (message.op !== 'publish' || !message.msg) return;
+  const m = message.msg, now = performance.now();
+  switch (message.topic) {
+    case '/robot/pose': {
+      const p = m.pose?.position, q = m.pose?.orientation;
+      if (!p || !q || ![p.x, p.y, q.x, q.y, q.z, q.w].every(Number.isFinite)) return;
+      ros.pose = {x: p.x, y: p.y, theta: Math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)),
+        frame: m.header?.frame_id || ''};
+      // The robot and Jetson clocks disagree, so age is measured on arrival.
+      ros.poseAt = now;
+      break;
+    }
+    case '/boya/state': ros.microphone = parseJson(m.data)?.state || undefined; break;
+    case '/robot_audio/playing': ros.speaker = m.data === true; break;
+    case '/navigation_feedback': break; // Regular chassis traffic keeps the feed marked live.
+    case '/live/status': ros.agent = parseJson(m.data)?.agent || undefined; ros.agentAt = now; break;
+    case '/live/conversation': {
+      const raw = parseJson(m.data), turn = rosTurn(raw, ros.turns.get(raw?.id));
+      if (!turn) return;
+      ros.turns.set(turn.id, turn);
+      if (ros.turns.size > maxRosTurns) ros.turns.delete(ros.turns.keys().next().value);
+      break;
+    }
+    default: return;
+  }
+  applySnapshot(rosSnapshot(now));
+}
+function rosSnapshot(now) {
+  const pose = ros.pose && ['map', '/map'].includes(ros.pose.frame) ? {
+    ...ros.pose, at: ros.poseAt, age: (now - ros.poseAt) / 1000, stale: false,
+    // /robot/pose does not name its chassis map; the robot runs the one in map.json.
+    map: new URL(location.href).searchParams.get('map') || map?.name, map_source: 'configuration',
+  } : null;
+  return {type: 'snapshot',
+    turns: [...ros.turns.values()].sort((a, b) => a.at - b.at),
+    // The agent repeats /live/status every 2 s; silence means it stopped or paused.
+    status: {agent: !ros.agentAt ? undefined : now - ros.agentAt < agentStatusTimeout ? ros.agent : 'offline',
+      microphone: ros.microphone, speaker: ros.speaker},
+    pose, pose_reason: ros.pose ? 'Robot pose is not in the map frame' : 'Waiting for /robot/pose'};
+}
+
 function hideToken() {
   $('token').type = 'password';
   $('toggle-token').setAttribute('aria-label','Show access token');
@@ -26,7 +97,7 @@ function savedConnection() {
     const saved = JSON.parse(localStorage.getItem(savedConnectionKey) || 'null');
     if (!saved) return null;
     if (typeof saved.endpoint !== 'string' || typeof saved.token !== 'string' ||
-        !saved.token || saved.token.length > 4096 || !Number.isFinite(saved.expiresAt) ||
+        (!saved.token && !isRosEndpoint(saved.endpoint)) || saved.token.length > 4096 || !Number.isFinite(saved.expiresAt) ||
         saved.expiresAt <= Date.now() || saved.expiresAt > Date.now() + rememberDuration + 60000) {
       forgetConnection(); return null;
     }
@@ -97,53 +168,63 @@ function connect(url, token, remember = false) {
   disconnect();
   const parsed = new URL(url);
   if (!['ws:', 'wss:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw new Error('Use a ws:// or wss:// address ending in /ws, without a query or password.');
+    throw new Error('Use a ws:// or wss:// address, such as ws://robot:9090 for the ROS bridge, without a query or password.');
   }
   if (location.protocol === 'https:' && parsed.protocol !== 'wss:') {
     throw new Error('This HTTPS page needs a secure wss:// connection. You can also open the dashboard directly on the robot’s network.');
   }
-  if (parsed.pathname !== '/ws') throw new Error('The dashboard endpoint must end in /ws.');
-  endpoint = parsed.href; pairedToken = token; rememberConnection = remember;
+  rosMode = isRosEndpoint(parsed.href);
+  endpoint = parsed.href; pairedToken = rosMode ? '' : token; rememberConnection = remember;
   if (!remember) forgetConnection();
   try { localStorage.setItem('masar-dashboard-endpoint', endpoint); } catch { /* private browser */ }
   shouldReconnect = true;
   openSocket();
 }
+let authenticated = false;
+function applySnapshot(data) {
+  if (data.type !== 'snapshot' || !Array.isArray(data.turns)) return;
+  const previousNewest = turns().at(-1)?.id;
+  const followedLatest = displayMode === 'map' || !selectedId || selectedId === previousNewest;
+  snapshot = data; receivedAt = performance.now();
+  if (data.scene) { nodes = data.scene.nodes || []; aliases = data.scene.aliases || {}; }
+  if (followedLatest || !turns().some(t => t.id === selectedId)) selectedId = turns().at(-1)?.id || null;
+  if (previousNewest !== turns().at(-1)?.id && followedLatest) inspected = null;
+  if (!authenticated) {
+    authenticated = true; credentialVerified = true;
+    rememberVerifiedConnection(); hideToken();
+    errorText(''); $('connection-dialog').close();
+    $('open-connection').firstChild.textContent = 'Connected ';
+  }
+  if (data.pose && data.pose.at !== poseTarget?.at) {
+    poseFrom = poseTarget && Math.hypot(poseTarget.x - data.pose.x, poseTarget.y - data.pose.y) < 1.5 ? displayPose() : data.pose;
+    poseTarget = data.pose; poseChanged = performance.now();
+  } else if (!data.pose) { poseTarget = poseFrom = null; }
+  renderConversation(); updateStatus();
+}
 function openSocket() {
   if (!shouldReconnect) return;
   connectedText('Connecting');
   const ws = socket = new WebSocket(endpoint);
-  let authenticated = false;
-  ws.onopen = () => ws.send(JSON.stringify({token: pairedToken}));
+  authenticated = false;
+  if (rosMode) ros = {turns: new Map()};
+  ws.onopen = () => {
+    if (!rosMode) { ws.send(JSON.stringify({token: pairedToken})); return; }
+    for (const [topic, type, throttle] of rosTopics) {
+      ws.send(JSON.stringify({op: 'subscribe', id: `dashboard:${topic}`, topic, type, throttle_rate: throttle, queue_length: 1}));
+    }
+  };
   ws.onmessage = (event) => {
     if (ws !== socket) return;
     try {
       const data = JSON.parse(event.data);
-      if (data.type !== 'snapshot' || !Array.isArray(data.turns)) return;
-      const previousNewest = turns().at(-1)?.id;
-      const followedLatest = displayMode === 'map' || !selectedId || selectedId === previousNewest;
-      snapshot = data; receivedAt = performance.now();
-      if (data.scene) { nodes = data.scene.nodes || []; aliases = data.scene.aliases || {}; }
-      if (followedLatest || !turns().some(t => t.id === selectedId)) selectedId = turns().at(-1)?.id || null;
-      if (previousNewest !== turns().at(-1)?.id && followedLatest) inspected = null;
-      if (!authenticated) {
-        authenticated = true; credentialVerified = true;
-        rememberVerifiedConnection(); hideToken();
-        errorText(''); $('connection-dialog').close();
-        $('open-connection').firstChild.textContent = 'Connected ';
-      }
-      if (data.pose && data.pose.at !== poseTarget?.at) {
-        poseFrom = poseTarget && Math.hypot(poseTarget.x - data.pose.x, poseTarget.y - data.pose.y) < 1.5 ? displayPose() : data.pose;
-        poseTarget = data.pose; poseChanged = performance.now();
-      } else if (!data.pose) { poseTarget = poseFrom = null; }
-      renderConversation(); updateStatus();
+      if (rosMode) handleRos(data); else applySnapshot(data);
     } catch { connectedText('Invalid robot data'); }
   };
   ws.onclose = (event) => {
     if (ws !== socket) return;
     connectedText('Disconnected'); updateStatus();
     $('open-connection').firstChild.textContent = 'Connect robot ';
-    if (event.code === 1008) {
+    if (event.code === 1008 && !rosMode) {
       shouldReconnect = false; credentialVerified = false;
       forgetConnection(); hideToken();
       errorText('Connection refused. Check the access token.');
