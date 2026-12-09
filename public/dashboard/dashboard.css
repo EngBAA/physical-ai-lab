@@ -56,3 +56,30 @@
 #toggle-token[aria-pressed=true] .eye-slash{display:block}
 dialog .remember-device{display:flex;align-items:center;gap:10px;margin:15px 0 0;min-height:34px;cursor:pointer}
 dialog .remember-device input{display:inline-block;width:17px;height:17px;margin:0;padding:0;accent-color:var(--gold);cursor:pointer}
+
+/* Visitor summary: one plain line per fact, the action highlighted in gold. */
+.summary{list-style:none;margin:18px 0 0;padding:0;display:grid;gap:10px}
+.summary-row{display:grid;grid-template-columns:150px 1fr;column-gap:16px;align-items:baseline;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#ffffff04}
+.summary-title{grid-row:span 2;white-space:nowrap;font-size:10px;letter-spacing:1.4px;text-transform:uppercase;color:var(--muted);display:flex;align-items:center;gap:8px}
+.summary-title:before{content:'';width:7px;height:7px;border-radius:50%;background:var(--mint);flex:none}
+.summary-value{font-size:16px;color:var(--ink);line-height:1.35}
+.summary-hint{font-size:12px;color:var(--muted);margin-top:3px}
+.summary-row.nearest .summary-value{color:var(--gold)}
+.summary-row.action{border-color:#e8c48140;background:#e8c4810a}
+.summary-row.action .summary-title:before{background:var(--gold)}
+.summary-row.action .summary-value{color:var(--gold);font-weight:600}
+.summary-row.pending .summary-value{color:var(--muted)}
+.summary-row.pending .summary-title:before{animation:summary-pulse 1.2s ease-in-out infinite}
+@keyframes summary-pulse{50%{opacity:.25}}
+@media(prefers-reduced-motion:reduce){.summary-row.pending .summary-title:before{animation:none}}
+.step-details{margin-top:16px}
+.step-details summary{cursor:pointer;font-size:11px;color:var(--muted);list-style-position:inside}
+.step-details summary:hover{color:var(--ink)}
+.step-details[open] #steps{margin-top:14px}
+.step-details.alone summary{display:none}
+@media(max-width:520px){.summary-row{grid-template-columns:1fr}.summary-title{grid-row:auto;margin-bottom:4px}}
+:root[data-view=chat] .summary{gap:14px;margin-top:22px}
+:root[data-view=chat] .summary-row{grid-template-columns:190px 1fr;padding:16px 20px}
+:root[data-view=chat] .summary-title{font-size:12px}
+:root[data-view=chat] .summary-value{font-size:clamp(18px,2.2vw,24px)}
+:root[data-view=chat] .summary-hint{font-size:14px}

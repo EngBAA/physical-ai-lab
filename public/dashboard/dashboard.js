@@ -66,8 +66,9 @@ function setDisplay(mode) {
   if (mode !== 'chat') {
     resize();
     if (map) reset();
-    else loadMap();
   }
+  // The chat view also needs the map data for the visitor summary.
+  if (!map) loadMap();
 }
 
 const label = (name) => String(name || '').replaceAll('_', ' ');
@@ -175,12 +176,14 @@ function updateStatus() {
   canvas.dataset.localized = valid ? 'true' : 'false';
   const working = online && state?.agent === 'ready' && ['thinking', 'answering'].includes(selectedTurn()?.state);
   $('thinking').hidden = !working;
+  renderSummary();
 }
 function renderConversation() {
   const turn = selectedTurn(), list = turns(), index = list.indexOf(turn);
   $('turn-count').textContent = turn ? `${index + 1} / ${list.length}` : '—';
   $('previous').disabled = index <= 0;
   $('next').disabled = index < 0 || index >= list.length - 1;
+  renderSummary();
   const key = JSON.stringify(turn);
   if (key === lastRendered) return;
   lastRendered = key;
@@ -222,6 +225,118 @@ function renderConversation() {
     li.textContent = turn ? 'Waiting for robot activity…' : 'Searches and routes will appear here.';
     $('steps').append(li);
   }
+}
+
+// Plain-language summary for visitors: where Masar is, what it is looking for,
+// the nearest match and what it is doing. Worked out from the turn, the live
+// pose and map.json, so it needs nothing extra from the robot.
+const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+const niceName = (name) => capital(label(name).trim());
+function zoneAt(point) {
+  if (!map) return null;
+  // Rooms such as the entrance sit inside chambers; prefer the more specific one.
+  const zones = [...(map.plan?.areas || []), ...(map.plan?.chambers || [])];
+  return zones.find(z => z.outlines.some(r => containsPoint(point, r))) || null;
+}
+function zoneText(zone) {
+  if (!zone) return '';
+  return map.plan?.chambers?.includes(zone) ? `${zone.label} chamber` : zone.label;
+}
+function nearestPlace(point) {
+  const places = mappedNodes().filter(n => n.place && !/^junction|^stairs$|^pipes$/.test(n.name));
+  let best = null, bestDistance = Infinity;
+  for (const n of places) {
+    const d = Math.hypot(n.x - point.x, n.y - point.y);
+    if (d < bestDistance) { best = n; bestDistance = d; }
+  }
+  return best;
+}
+function distanceText(metres) {
+  if (metres < 1.5) return 'right here';
+  return `about ${Math.round(metres)} m away`;
+}
+const robotPoint = () => (snapshot?.pose && snapshot.pose.map === map?.name ? snapshot.pose : null);
+function summarize(turn) {
+  if (!turn) return [];
+  const rows = [], pose = robotPoint();
+  if (pose) {
+    const place = nearestPlace(pose), zone = zoneAt(pose);
+    const zoneLabel = zoneText(zone);
+    const placeLabel = place ? niceName(place.name) : zoneLabel || 'In the lab';
+    rows.push({kind: 'location', title: 'Current location', value: placeLabel,
+      hint: zoneLabel && zoneLabel.toLowerCase() !== placeLabel.toLowerCase() ? zoneLabel : ''});
+  } else {
+    rows.push({kind: 'location', title: 'Current location', value: 'Finding my position…', pending: true});
+  }
+  const names = turn.targets?.length ? turn.targets : [];
+  const found = resolve(names).filter(n => !n.place || names.includes(n.name));
+  const ended = ['interrupted', 'failed', 'disconnected', 'expired', 'discarded', 'not understood'].includes(turn.state);
+  const working = ['listening', 'thinking', 'answering'].includes(turn.state) || (!turn.answer && !ended);
+  if (!found.length) {
+    if (working) rows.push({kind: 'search', title: 'Looking for', value: 'Working it out…', pending: true});
+    rows.push({kind: 'action', title: 'Action', value: ended ? 'Stopped' : working ? 'Searching the lab…' : 'Couldn’t find it in the lab',
+      pending: working});
+    return rows;
+  }
+  const sorted = pose ? [...found].sort((a, b) => Math.hypot(a.x - pose.x, a.y - pose.y) - Math.hypot(b.x - pose.x, b.y - pose.y)) : found;
+  const nearest = sorted[0];
+  const distance = pose ? distanceText(Math.hypot(nearest.x - pose.x, nearest.y - pose.y)) : '';
+  const unique = (list) => list.filter((v, i, all) => v && all.findIndex(o => o.toLowerCase() === v.toLowerCase()) === i);
+  if (nearest.place) {
+    // A destination such as "Spark": name the chamber or room, not the waypoint.
+    const zone = zoneText(zoneAt(nearest)), place = niceName(nearest.name);
+    rows.push({kind: 'nearest', title: 'Going to', value: zone || place,
+      hint: unique([zone && zone.toLowerCase() !== place.toLowerCase() ? `Near the ${label(nearest.name)}` : '', distance]).join(' · ')});
+  } else if (found.length > 1) {
+    rows.push({kind: 'search', title: 'Looking for', value: niceName(nearest.name).replace(/\s+\d+$/, ''),
+      hint: `${found.length} in the lab`});
+    rows.push({kind: 'nearest', title: 'Nearest', value: niceName(nearest.name),
+      hint: unique([nearest.parent ? niceName(nearest.parent) : '', zoneText(zoneAt(nearest)), distance]).join(' · ')});
+  } else {
+    rows.push({kind: 'search', title: 'Looking for', value: niceName(nearest.name)});
+    const [area, ...rest] = unique([nearest.parent ? niceName(nearest.parent) : '', zoneText(zoneAt(nearest)), distance]);
+    rows.push({kind: 'nearest', title: 'Where it is', value: area || 'In the lab', hint: rest.join(' · ')});
+  }
+  const route = (turn.route || []).map(name => resolve([name]).find(n => n.place)).filter(Boolean);
+  const stepText = (turn.steps || []).map(s => `${s.kind} ${s.label}`).join(' ').toLowerCase();
+  const guiding = route.length > 1 || /\b(navigat|guid|go(ing)? to|walk|driv)/.test(stepText);
+  // Already standing in the requested chamber or room counts as arrived.
+  const targetZone = nearest.place ? zoneAt(nearest) : null;
+  const alreadyThere = pose && nearest.place && (Math.hypot(nearest.x - pose.x, nearest.y - pose.y) < 1.5 ||
+    (targetZone && targetZone === zoneAt(pose)));
+  let action;
+  if (ended) action = {value: 'Stopped'};
+  else if (alreadyThere) action = {value: 'Arrived', hint: 'We are here'};
+  else if (guiding) {
+    const goal = route.at(-1) || nearest;
+    const arrived = pose && Math.hypot(goal.x - pose.x, goal.y - pose.y) < 1.2;
+    action = arrived ? {value: 'Arrived', hint: nearest.place ? 'We are here' : `${niceName(nearest.name)} is here`}
+      : {value: 'Taking you there', hint: 'Follow Masar'};
+  } else action = {value: 'Pointing to it', hint: `Look where Masar is pointing`};
+  rows.push({kind: 'action', title: 'Action', ...action});
+  return rows;
+}
+let lastSummary = '';
+function renderSummary() {
+  const turn = selectedTurn();
+  const rows = summarize(turn), key = JSON.stringify(rows);
+  if (key === lastSummary) return;
+  lastSummary = key;
+  const list = $('summary');
+  list.replaceChildren();
+  list.hidden = !rows.length;
+  for (const row of rows) {
+    const li = document.createElement('li'); li.className = `summary-row ${row.kind}${row.pending ? ' pending' : ''}`;
+    const title = document.createElement('span'); title.className = 'summary-title'; title.textContent = row.title;
+    const value = document.createElement('span'); value.className = 'summary-value'; value.textContent = row.value;
+    li.append(title, value);
+    if (row.hint) { const hint = document.createElement('span'); hint.className = 'summary-hint'; hint.textContent = row.hint; li.append(hint); }
+    list.append(li);
+  }
+  // Keep the technical steps folded away unless there is nothing simpler to show.
+  const details = document.querySelector('.step-details'), alone = !rows.length;
+  if (details.classList.contains('alone') !== alone) details.open = alone;
+  details.classList.toggle('alone', alone);
 }
 
 // One affine camera for floors, objects, paths and measured robot positions.
@@ -514,8 +629,16 @@ function draw(now) {
     ctx.fillStyle = '#d0d8d2'; ctx.textAlign = 'center';
     ctx.fillText(text, box[0] + box[2] / 2, box[1] + fontSize + 3);
   }
-  targetNodes.forEach((n, i) => {
+  // With several matches, only the one nearest Masar gets the big ring and label,
+  // matching the visitor summary; the others stay as small gold dots.
+  const robotNow = displayPose();
+  if (robotNow && !inspected) targetNodes.sort((a, b) =>
+    Math.hypot(a.x - robotNow.x, a.y - robotNow.y) - Math.hypot(b.x - robotNow.x, b.y - robotNow.y));
+  const several = targetNodes.length > 1 && !inspected;
+  [...targetNodes].reverse().forEach((n, r) => {
+    const i = targetNodes.length - 1 - r;
     const p = project(n.x, n.y, .12), pulse = reducedMotion ? .5 : (Math.sin(now / 420) + 1) / 2;
+    if (several && i > 0) { dot(p, 3, '#e8c481aa', '#e8c48155'); return; }
     dot(p, 9 + pulse * 7, '#e8c48108', `rgba(232,196,129,${.65 - pulse * .4})`);
     dot(p, 3.5, '#e8c481');
     const top = [p[0], p[1] - 23 - (i % 2) * 25];
@@ -672,6 +795,7 @@ function loadMap() {
       if (!nodes.length) nodes = map.nodes;
       resize(); reset();
       $('map-error').hidden = true;
+      lastSummary = ''; renderSummary();
     } catch {
       map = null;
       $('map-error').hidden = false; $('map-error').textContent = 'The lab map could not load. Refresh to try again.';

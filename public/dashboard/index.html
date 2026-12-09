@@ -6,8 +6,8 @@
   <meta name="theme-color" content="#091c26">
   <meta name="description" content="Masar's live conversation and lab map.">
   <title>Masar · Live dashboard</title>
-  <link rel="stylesheet" href="./dashboard.css?v=token-controls-20261117">
-  <script type="module" src="./dashboard.js?v=token-controls-20261117"></script>
+  <link rel="stylesheet" href="./dashboard.css?v=visitor-summary-20261209">
+  <script type="module" src="./dashboard.js?v=visitor-summary-20261209"></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
@@ -42,7 +42,7 @@
       <div class="conversation-bar"><div class="mic-status"><svg><use href="#mic-icon"/></svg><span id="mic-status">Robot microphone</span></div><div class="history-controls"><button id="previous" aria-label="Previous question" disabled>‹</button><span id="turn-count">—</span><button id="next" aria-label="Next question" disabled>›</button></div></div>
       <div class="conversation-scroll">
         <article class="visitor section"><div class="section-label"><span class="person-icon"><svg><use href="#visitor-icon"/></svg></span><h2>Visitor</h2><time id="question-time"></time></div><p id="question" class="question placeholder">Waiting for a question…</p></article>
-        <article class="activity section"><div class="section-label"><span class="person-icon"><svg><use href="#route-icon"/></svg></span><h2>Activity</h2><span id="thinking" class="thinking" hidden aria-label="Masar is working"><i></i><i></i><i></i></span></div><ol id="steps" aria-label="Robot activity"><li class="empty-step">Searches and routes will appear here.</li></ol></article>
+        <article class="activity section"><div class="section-label"><span class="person-icon"><svg><use href="#route-icon"/></svg></span><h2>Activity</h2><span id="thinking" class="thinking" hidden aria-label="Masar is working"><i></i><i></i><i></i></span></div><ol id="summary" class="summary" aria-label="What Masar is doing" aria-live="polite"></ol><details class="step-details alone" open><summary>How Masar worked it out</summary><ol id="steps" aria-label="Robot activity"><li class="empty-step">Searches and routes will appear here.</li></ol></details></article>
         <article class="answer section"><div class="section-label"><span class="person-icon masar-face"><svg><use href="#masar-icon"/></svg></span><h2>Masar</h2><span class="audio-status" id="speaker-status"><svg><use href="#sound-icon"/></svg><span>Robot speaker</span></span></div><p id="answer" class="answer-text placeholder" aria-live="polite" aria-atomic="true">Listening starts on Masar’s microphone.</p><p id="turn-status" class="turn-status"></p></article>
       </div>
     </section>
