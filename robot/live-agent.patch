@@ -1,5 +1,252 @@
---- live-agent-original/session.py	2026-12-09 14:21:04.254036801 +0400
-+++ live-agent-patched/session.py	2026-12-09 14:22:48.535863117 +0400
+diff -Naur a/realman_live/dashboard_feed.py b/realman_live/dashboard_feed.py
+--- a/realman_live/dashboard_feed.py	1970-01-01 04:00:00.000000000 +0400
++++ b/realman_live/dashboard_feed.py	2026-12-09 15:12:32.104886319 +0400
+@@ -0,0 +1,208 @@
++"""Publish the live conversation for the TV and tablet dashboard over ROS.
++
++The dashboard reads two latched std_msgs/String topics through rosbridge:
++
++``/live/conversation``
++    JSON for one visitor turn, republished whenever it changes::
++
++        {"id": "3f2a...", "at": 1796810540.6, "question": "Where is the kitchen?",
++         "answer": "Follow me.", "state": "thinking", "targets": ["kitchen"],
++         "route": ["entrance", "kitchen"], "steps": [{"kind": "tool",
++         "label": "Driving to kitchen", "nodes": ["kitchen"]}]}
++
++    state is listening, thinking, answering, done or interrupted.
++
++``/live/status``
++    ``{"agent": "ready" | "connecting" | "reconnecting" | "offline", "at": ...}``,
++    repeated every few seconds so a stopped agent goes stale on the dashboard.
++
++Nothing here may disturb the conversation: every publish is best effort.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import threading
++import time
++import uuid
++
++log = logging.getLogger(__name__)
++
++CONVERSATION_TOPIC = "/live/conversation"
++STATUS_TOPIC = "/live/status"
++STATUS_INTERVAL_S = 2.0
++
++# tool name -> (argument shown, step label). "{}" takes the argument.
++TOOL_STEPS = {
++    "navigate_to": ("destination", "Driving to {}"),
++    "point_at": ("target", "Pointing at {}"),
++    "point_from_here": ("target", "Pointing at {}"),
++    "face_object": ("target", "Turning to {}"),
++    "lookup": ("subject", "Checking the lab records for {}"),
++    "look": ("direction", "Looking {}"),
++    "where_am_i": (None, "Checking where I am"),
++    "describe_view": (None, "Looking with the camera"),
++    "look_at_speaker": (None, "Turning to face you"),
++    "tour": (None, "Starting the tour"),
++}
++# Tools whose argument is a place or object on the lab map.
++MAP_TOOLS = frozenset({"navigate_to", "point_at", "point_from_here", "face_object"})
++# Expression changes are not something a visitor needs to read about.
++QUIET_TOOLS = frozenset({"set_emotion"})
++ENDED = frozenset({"done", "interrupted"})
++
++
++class DashboardFeed:
++    """Turn transcript fragments and tool calls into dashboard turns.
++
++    All conversation methods are called from the session's event loop; only the
++    status heartbeat runs on another thread, hence the lock.
++    """
++
++    def __init__(self, publish_turn, publish_status, clock=time.time):
++        self._publish_turn = publish_turn
++        self._publish_status = publish_status
++        self._clock = clock
++        self._lock = threading.Lock()
++        self._turn: dict | None = None
++        self._tools_running = 0
++        self._line_open = False
++        self._status = "connecting"
++
++    # -- agent status ----------------------------------------------------------
++
++    def status(self, state: str) -> None:
++        with self._lock:
++            self._status = state
++        self.heartbeat()
++
++    def heartbeat(self) -> None:
++        with self._lock:
++            payload = json.dumps({"agent": self._status, "at": self._clock()})
++        self._send(self._publish_status, payload)
++
++    # -- conversation ----------------------------------------------------------
++
++    def heard(self, text: str) -> None:
++        """A fragment of the visitor's speech."""
++        if not text:
++            return
++        turn = self._turn
++        # The visitor speaking after Masar answered starts the next question.
++        if turn is None or turn["answer"] or turn["state"] in ENDED:
++            turn = self._new_turn()
++        turn["question"] += text
++        turn["state"] = "listening"
++        self._publish()
++
++    def said(self, text: str) -> None:
++        """A fragment of Masar's own speech."""
++        if not text:
++            return
++        turn = self._turn or self._new_turn()
++        if not self._line_open and turn["answer"] and not turn["answer"][-1].isspace() \
++                and not text[0].isspace():
++            text = " " + text  # a new sentence after a tool ran
++        self._line_open = True
++        turn["answer"] += text
++        turn["state"] = "answering"
++        self._publish()
++
++    def line_finished(self) -> None:
++        """Masar's line has gone quiet."""
++        self._line_open = False
++        turn = self._turn
++        if turn is None or turn["state"] in ENDED:
++            return
++        turn["state"] = "thinking" if self._tools_running else "done"
++        self._publish()
++
++    def interrupted(self) -> None:
++        self._line_open = False
++        if self._turn is not None:
++            self._turn["state"] = "interrupted"
++            self._publish()
++
++    def tool_started(self, name: str, arguments: dict) -> None:
++        if name in QUIET_TOOLS:
++            return
++        self._tools_running += 1
++        turn = self._turn or self._new_turn()
++        key, label = TOOL_STEPS.get(name, (None, name.replace("_", " ").capitalize()))
++        value = str((arguments or {}).get(key) or "").strip() if key else ""
++        shown = value.replace("_", " ")
++        text = label.format(shown) if value else label.replace(" {}", "").replace("{}", "")
++        nodes = [value] if value and name in MAP_TOOLS else []
++        turn["steps"].append({"kind": "tool", "label": text, "nodes": nodes})
++        if nodes:
++            turn["targets"] = nodes
++        if turn["state"] not in ENDED:
++            turn["state"] = "thinking"
++        self._publish()
++
++    def tool_finished(self, name: str, result) -> None:
++        if name in QUIET_TOOLS:
++            return
++        self._tools_running = max(0, self._tools_running - 1)
++        turn = self._turn
++        if turn is None:
++            return
++        result = result if isinstance(result, dict) else {}
++        error = result.get("error")
++        if error:
++            turn["steps"].append({"kind": "error", "label": f"Could not finish: {str(error)[:160]}",
++                                  "nodes": []})
++        elif name == "navigate_to":
++            route = result.get("route")
++            if isinstance(route, list) and route:
++                turn["route"] = [str(waypoint) for waypoint in route]
++            location = str(result.get("location") or "").replace("_", " ")
++            arrived = "Already here" if result.get("status") == "already there" else "Arrived"
++            turn["steps"].append({"kind": "tool",
++                                  "label": f"{arrived} at {location}" if location else arrived,
++                                  "nodes": []})
++        self._publish()
++
++    # -- internals -------------------------------------------------------------
++
++    def _new_turn(self) -> dict:
++        self._line_open = False
++        self._turn = {"id": uuid.uuid4().hex[:12], "at": self._clock(), "question": "",
++                      "answer": "", "state": "listening", "targets": [], "route": [], "steps": []}
++        return self._turn
++
++    def _publish(self) -> None:
++        turn = dict(self._turn)
++        turn["question"] = turn["question"].strip()
++        turn["answer"] = turn["answer"].strip()
++        self._send(self._publish_turn, json.dumps(turn, ensure_ascii=False))
++
++    @staticmethod
++    def _send(publish, payload: str) -> None:
++        try:
++            publish(payload)
++        except Exception:  # never let the dashboard disturb the conversation
++            log.debug("[DASHBOARD] publish failed", exc_info=True)
++
++
++def make_ros_feed():
++    """The feed on its two latched ROS topics, with a status heartbeat.
++
++    Off when REALMAN_DASHBOARD is 0.
++    """
++    import os
++
++    if os.environ.get("REALMAN_DASHBOARD", "1").strip() in {"0", "false", "no", "off"}:
++        return None
++    import rospy
++    from std_msgs.msg import String
++
++    turns = rospy.Publisher(CONVERSATION_TOPIC, String, queue_size=20, latch=True)
++    status = rospy.Publisher(STATUS_TOPIC, String, queue_size=2, latch=True)
++    feed = DashboardFeed(lambda payload: turns.publish(String(data=payload)),
++                         lambda payload: status.publish(String(data=payload)))
++    feed.timer = rospy.Timer(rospy.Duration(STATUS_INTERVAL_S), lambda _event: feed.heartbeat())
++    feed.heartbeat()
++    log.info("[LIVE] Dashboard feed on %s and %s.", CONVERSATION_TOPIC, STATUS_TOPIC)
++    return feed
+diff -Naur a/realman_live/service.py b/realman_live/service.py
+--- a/realman_live/service.py	2026-12-09 15:12:32.103886306 +0400
++++ b/realman_live/service.py	2026-12-09 15:12:32.104886319 +0400
+@@ -267,6 +267,7 @@
+     from realman_agent.Final_Agent.service import camera_queries, map_links, pointing_names
+ 
+     from .knowledge import load as load_knowledge_base
++    from .dashboard_feed import make_ros_feed
+     from .prompt import system_instruction
+     from .session import LiveSession
+ 
+@@ -312,11 +313,13 @@
+ 
+     client = genai.Client(api_key=api_key)
+     log.info("[LIVE] Gemini client created.")
++    feed = make_ros_feed()
+     live = LiveSession(
+         lambda config: client.aio.live.connect(model=settings.GEMINI_MODEL, config=config),
+         speaker, tools, types=types, microphone=microphone,
+         listen_while_speaking=settings.LISTEN_WHILE_SPEAKING,
+         barge_in_on_speech=settings.BARGE_IN_ON_SPEECH,
++        feed=feed,
+     )
+     microphone.sink = live.submit_audio
+     # Someone standing in the way of a drive: Gemini asks them to move, in its own
+@@ -336,6 +339,8 @@
+     try:
+         asyncio.run(_serve(live, instruction))
+     finally:
++        if feed is not None:
++            feed.status("offline")
+         _shut_down(tracker, subscriber, microphone, speaker)
+ 
+ 
+diff -Naur a/realman_live/session.py b/realman_live/session.py
+--- a/realman_live/session.py	2026-12-09 15:12:32.103886306 +0400
++++ b/realman_live/session.py	2026-12-09 15:12:32.104886319 +0400
 @@ -65,8 +65,10 @@
      """
  
@@ -93,36 +340,3 @@
          await self._respond(function_call, result)
  
      async def _respond(self, function_call, result: dict) -> None:
---- live-agent-original/service.py	2026-12-09 14:21:04.273037514 +0400
-+++ live-agent-patched/service.py	2026-12-09 14:22:48.535863117 +0400
-@@ -267,6 +267,7 @@
-     from realman_agent.Final_Agent.service import camera_queries, map_links, pointing_names
- 
-     from .knowledge import load as load_knowledge_base
-+    from .dashboard_feed import make_ros_feed
-     from .prompt import system_instruction
-     from .session import LiveSession
- 
-@@ -312,11 +313,13 @@
- 
-     client = genai.Client(api_key=api_key)
-     log.info("[LIVE] Gemini client created.")
-+    feed = make_ros_feed()
-     live = LiveSession(
-         lambda config: client.aio.live.connect(model=settings.GEMINI_MODEL, config=config),
-         speaker, tools, types=types, microphone=microphone,
-         listen_while_speaking=settings.LISTEN_WHILE_SPEAKING,
-         barge_in_on_speech=settings.BARGE_IN_ON_SPEECH,
-+        feed=feed,
-     )
-     microphone.sink = live.submit_audio
-     # Someone standing in the way of a drive: Gemini asks them to move, in its own
-@@ -336,6 +339,8 @@
-     try:
-         asyncio.run(_serve(live, instruction))
-     finally:
-+        if feed is not None:
-+            feed.status("offline")
-         _shut_down(tracker, subscriber, microphone, speaker)
- 
- 
