@@ -10,6 +10,8 @@ topics the dashboard reads:
     /navigation_feedback   std_msgs/String (JSON)      chassis status (liveness)
     /live/status           std_msgs/String (JSON)      {"agent": "ready"|...}
     /live/conversation     std_msgs/String (JSON)      one conversation turn
+    /camera/color/image_raw/compressed                  one frame, only when a story
+                                                        step shows the camera view
 
 No ROS services or parameters are exposed. rosbridge has no password, so
 anyone on the robot's network can read these topics (and could publish to

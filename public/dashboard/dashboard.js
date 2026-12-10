@@ -16,6 +16,8 @@ let rememberConnection = false, credentialVerified = false, restoredEndpoint = '
 // rosbridge WebSocket (e.g. ws://robot:9090), from whose topics it is built here.
 const isRosEndpoint = (href) => { try { return new URL(href).pathname !== '/ws'; } catch { return false; } };
 let rosMode = false, ros = null;
+// ?demo plays sample visitor questions on the real map, without a robot.
+const demoMode = new URL(location.href).searchParams.has('demo');
 const rosTopics = [
   // [topic, type, minimum milliseconds between messages]
   ['/robot/pose', 'geometry_msgs/PoseStamped', 200],
@@ -26,6 +28,29 @@ const rosTopics = [
   ['/live/conversation', 'std_msgs/String', 0],
 ];
 const maxRosTurns = 30, agentStatusTimeout = 7000;
+// A story step with camera: true gets one frame from the robot's camera, taken
+// when the step appears; the dashboard never streams video.
+const cameraTopic = '/camera/color/image_raw/compressed', cameraTimeout = 5000, maxCameraFrames = 12;
+function wantCameraFrames() {
+  for (const turn of ros.turns.values()) (turn.story || []).forEach((step, i) => {
+    const key = `${turn.id}:${i}`;
+    if (!step.camera || ros.frames.has(key) || ros.cameraWanted) return;
+    ros.cameraWanted = key;
+    socket?.send(JSON.stringify({op: 'subscribe', id: 'dashboard:camera', topic: cameraTopic,
+      type: 'sensor_msgs/CompressedImage', throttle_rate: 0, queue_length: 1}));
+    clearTimeout(ros.cameraTimer);
+    ros.cameraTimer = setTimeout(() => cameraFrame(null), cameraTimeout);
+  });
+}
+function cameraFrame(image) {
+  if (!ros?.cameraWanted) return;
+  clearTimeout(ros.cameraTimer);
+  socket?.send(JSON.stringify({op: 'unsubscribe', id: 'dashboard:camera', topic: cameraTopic}));
+  ros.frames.set(ros.cameraWanted, image);  // null: none arrived, don't ask again
+  if (ros.frames.size > maxCameraFrames) ros.frames.delete(ros.frames.keys().next().value);
+  ros.cameraWanted = null;
+  wantCameraFrames();
+}
 function parseJson(text) { try { return JSON.parse(text); } catch { return null; } }
 function rosTurn(raw, previous) {
   if (!raw || typeof raw.id !== 'string' || !raw.id) return null;
@@ -35,6 +60,9 @@ function rosTurn(raw, previous) {
   if (Number.isFinite(raw.at)) turn.at = raw.at;
   for (const key of ['question', 'answer', 'state']) if (text(raw[key]) !== undefined) turn[key] = raw[key];
   for (const key of ['targets', 'route']) if (names(raw[key])) turn[key] = names(raw[key]);
+  if (Array.isArray(raw.story)) turn.story = raw.story.filter(s => s && typeof s.title === 'string').slice(0, 12)
+    .map(s => ({icon: String(s.icon || ''), title: s.title, detail: text(s.detail), source: text(s.source),
+      image: text(s.image), imageAlt: text(s.imageAlt), tone: text(s.tone), camera: s.camera === true}));
   if (Array.isArray(raw.steps)) turn.steps = raw.steps.filter(s => s && typeof s.label === 'string')
     .map(s => ({kind: String(s.kind || 'step'), label: s.label, nodes: names(s.nodes) || []}));
   turn.at ??= Date.now() / 1000;
@@ -58,11 +86,17 @@ function handleRos(message) {
     case '/robot_audio/playing': ros.speaker = m.data === true; break;
     case '/navigation_feedback': break; // Regular chassis traffic keeps the feed marked live.
     case '/live/status': ros.agent = parseJson(m.data)?.agent || undefined; ros.agentAt = now; break;
+    case cameraTopic: {
+      const ok = typeof m.data === 'string' && m.data.length < 4e6 && /^[A-Za-z0-9+/=]+$/.test(m.data.slice(0, 200));
+      cameraFrame(ok ? `data:image/${/png/i.test(m.format || '') ? 'png' : 'jpeg'};base64,${m.data}` : null);
+      break;
+    }
     case '/live/conversation': {
       const raw = parseJson(m.data), turn = rosTurn(raw, ros.turns.get(raw?.id));
       if (!turn) return;
       ros.turns.set(turn.id, turn);
       if (ros.turns.size > maxRosTurns) ros.turns.delete(ros.turns.keys().next().value);
+      wantCameraFrames();
       break;
     }
     default: return;
@@ -76,7 +110,9 @@ function rosSnapshot(now) {
     map: new URL(location.href).searchParams.get('map') || map?.name, map_source: 'configuration',
   } : null;
   return {type: 'snapshot',
-    turns: [...ros.turns.values()].sort((a, b) => a.at - b.at),
+    turns: [...ros.turns.values()].sort((a, b) => a.at - b.at).map(turn => !turn.story?.some(s => s.camera) ? turn
+      : {...turn, story: turn.story.map((s, i) => s.camera && ros.frames.get(`${turn.id}:${i}`)
+        ? {...s, image: ros.frames.get(`${turn.id}:${i}`), imageAlt: 'What Masar’s camera saw'} : s)}),
     // The agent repeats /live/status every 2 s; silence means it stopped or paused.
     status: {agent: !ros.agentAt ? undefined : now - ros.agentAt < agentStatusTimeout ? ros.agent : 'offline',
       microphone: ros.microphone, speaker: ros.speaker},
@@ -143,7 +179,7 @@ function setDisplay(mode) {
 }
 
 const label = (name) => String(name || '').replaceAll('_', ' ');
-const fresh = () => socket?.readyState === WebSocket.OPEN && performance.now() - receivedAt < 2500;
+const fresh = () => demoMode || socket?.readyState === WebSocket.OPEN && performance.now() - receivedAt < 2500;
 const turns = () => snapshot?.turns || [];
 const selectedTurn = () => turns().find(t => t.id === selectedId) || turns().at(-1);
 const mappedNodes = () => nodes.filter(n => n.map === map?.name);
@@ -206,7 +242,7 @@ function openSocket() {
   connectedText('Connecting');
   const ws = socket = new WebSocket(endpoint);
   authenticated = false;
-  if (rosMode) ros = {turns: new Map()};
+  if (rosMode) ros = {turns: new Map(), frames: new Map(), cameraWanted: null};
   ws.onopen = () => {
     if (!rosMode) { ws.send(JSON.stringify({token: pairedToken})); return; }
     for (const [topic, type, throttle] of rosTopics) {
@@ -238,7 +274,8 @@ function openSocket() {
 }
 function updateStatus() {
   const online = fresh(), state = snapshot?.status;
-  if (online) connectedText(({ready: 'Live', connecting: 'Waiting for agent', reconnecting: 'Agent reconnecting', offline: 'Agent offline'})[state?.agent] || 'Waiting for agent', state?.agent === 'ready');
+  if (demoMode) connectedText('Demo', true);
+  else if (online) connectedText(({ready: 'Live', connecting: 'Waiting for agent', reconnecting: 'Agent reconnecting', offline: 'Agent offline'})[state?.agent] || 'Waiting for agent', state?.agent === 'ready');
   else if (socket?.readyState === WebSocket.OPEN) connectedText('Updates paused');
   const mic = online ? state?.microphone : 'unknown';
   $('mic-status').textContent = ({unmuted: 'Microphone on', muted_or_off: 'Microphone muted', unavailable: 'Microphone unavailable'})[mic] || 'Robot microphone';
@@ -397,10 +434,64 @@ function summarize(turn) {
   rows.push({kind: 'action', title: 'Action', ...action});
   return rows;
 }
+// Visitor story: the robot's own account of how it reached its answer, one
+// short first-person step per real event (heard, looked up, saw, moved...).
+// turn.story = [{icon, title, detail?, source?, image?, tone?: 'warn'|'done'}]
+const storyIcons = new Set(['hear', 'turn', 'remember', 'see', 'plan', 'move', 'point', 'decide', 'talk', 'warn', 'done']);
+const endedStates = ['done', 'interrupted', 'failed', 'disconnected', 'expired', 'discarded', 'not understood'];
+let storyTurnId = null;
+function richText(parent, text) {
+  // **word** marks the part a visitor should read first; everything is text, never HTML.
+  String(text || '').split('**').forEach((part, i) => {
+    if (!part) return;
+    if (i % 2) { const strong = document.createElement('strong'); strong.textContent = part; parent.append(strong); }
+    else parent.append(part);
+  });
+}
+function safeImage(src) {
+  return typeof src === 'string' && (/^data:image\/(jpeg|png|webp);base64,/.test(src) || /^\.{0,2}\/(?!\/)/.test(src));
+}
+function storyItem(step, active) {
+  const li = document.createElement('li');
+  li.className = `story-step${step.tone === 'warn' ? ' warn' : step.tone === 'done' ? ' done' : ''}${active ? ' active' : ''}`;
+  const icon = document.createElement('span'); icon.className = 'story-icon';
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', `#story-${storyIcons.has(step.icon) ? step.icon : 'decide'}`); svg.append(use); icon.append(svg);
+  const body = document.createElement('div'); body.className = 'story-body';
+  const title = document.createElement('p'); title.className = 'story-title'; richText(title, step.title); body.append(title);
+  if (step.detail) { const detail = document.createElement('p'); detail.className = 'story-detail'; richText(detail, step.detail); body.append(detail); }
+  if (safeImage(step.image)) {
+    const img = document.createElement('img'); img.className = 'story-image'; img.src = step.image;
+    img.alt = step.imageAlt || 'What Masar’s camera saw'; body.append(img);
+  }
+  if (step.source) { const source = document.createElement('span'); source.className = 'story-source'; source.textContent = step.source; body.append(source); }
+  li.append(icon, body);
+  return li;
+}
+function renderStory(turn) {
+  const list = $('story'), steps = Array.isArray(turn?.story) ? turn.story.filter(s => s && s.title) : [];
+  if (storyTurnId !== (turn?.id ?? null)) { list.replaceChildren(); storyTurnId = turn?.id ?? null; }
+  list.hidden = !steps.length;
+  const working = turn && !endedStates.includes(turn.state);
+  const here = rosMode && robotPoint() ? zoneText(zoneAt(robotPoint())) : '';
+  steps.forEach((original, i) => {
+    const active = working && i === steps.length - 1 && original.tone !== 'done';
+    // While it drives, say where it is now, from the live pose.
+    const step = active && original.icon === 'move' && here ? {...original, detail: `Now in the **${here}**`} : original;
+    const key = JSON.stringify([step, active]);
+    const current = list.children[i];
+    if (current?.dataset.key === key) return;
+    const item = storyItem(step, active); item.dataset.key = key;
+    if (current) { item.classList.add('settled'); current.replaceWith(item); } else list.append(item);
+  });
+  while (list.children.length > steps.length) list.lastElementChild.remove();
+  return steps.length > 0;
+}
 let lastSummary = '';
 function renderSummary() {
   const turn = selectedTurn();
-  const rows = summarize(turn), key = JSON.stringify(rows);
+  const hasStory = renderStory(turn);
+  const rows = hasStory ? [] : summarize(turn), key = JSON.stringify(rows);
   if (key === lastSummary) return;
   lastSummary = key;
   const list = $('summary');
@@ -415,7 +506,7 @@ function renderSummary() {
     list.append(li);
   }
   // Keep the technical steps folded away unless there is nothing simpler to show.
-  const details = document.querySelector('.step-details'), alone = !rows.length;
+  const details = document.querySelector('.step-details'), alone = !rows.length && !hasStory;
   if (details.classList.contains('alone') !== alone) details.open = alone;
   details.classList.toggle('alone', alone);
 }
@@ -891,7 +982,11 @@ if (!location.hostname.endsWith('github.io') && !$('endpoint').value) {
   $('endpoint').value = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
 }
 
-const remembered = savedConnection();
+if (demoMode) {
+  import('./demo.js?v=story-live-20261210').then(demo => demo.start({applySnapshot, loadMap, getMap: () => map,
+    resolve, zoneAt, zoneText}));
+}
+const remembered = demoMode ? null : savedConnection();
 if (remembered) {
   // Credentials are scoped to this browser origin and their exact WS endpoint.
   // Validation in connect() also rejects insecure endpoints on HTTPS pages.

@@ -85,3 +85,41 @@ dialog .remember-device input{display:inline-block;width:17px;height:17px;margin
 :root[data-view=chat] .summary-hint{font-size:14px}
 dialog code{font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--ink)}
 .form-note-inline{color:var(--muted)}
+
+/* Visitor story: Masar's own account of how it reached the answer. */
+.story{list-style:none;margin:20px 0 0;padding:0;display:grid}
+.story[hidden]{display:none}
+.story-step{position:relative;display:grid;grid-template-columns:38px 1fr;column-gap:14px;padding-bottom:16px;animation:story-in .45s ease-out both}
+.story-step.settled{animation:none}
+.story-step:not(:last-child):before{content:'';position:absolute;left:18.5px;top:38px;bottom:2px;border-left:1px solid #b6d7c62e}
+.story-icon{width:38px;height:38px;border-radius:50%;border:1px solid #b6d7c640;background:#b6d7c60d;color:var(--mint);display:flex;align-items:center;justify-content:center}
+.story-icon svg{width:19px;height:19px}
+.story-step.active .story-icon{border-color:var(--gold);color:var(--gold);background:#e8c48112;animation:story-pulse 1.4s ease-in-out infinite}
+.story-step.warn .story-icon{border-color:#e8c48170;color:var(--gold);background:#e8c48110}
+.story-step.done .story-icon{border-color:var(--mint);background:#b6d7c624}
+.story-body{min-width:0;padding-top:8px}
+.story-title{margin:0;font-size:15px;line-height:1.45;color:#cfdad8}
+.story-title strong,.story-detail strong{color:var(--ink);font-weight:600}
+.story-step.warn .story-title strong{color:var(--gold)}
+.story-detail{margin:4px 0 0;font-size:12.5px;line-height:1.5;color:var(--muted)}
+.story-image{display:block;margin-top:10px;width:100%;max-width:340px;aspect-ratio:16/10;object-fit:cover;border-radius:10px;border:1px solid var(--line);background:#081e29}
+.story-source{display:inline-block;margin-top:8px;font-size:10px;letter-spacing:.4px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:3px 9px}
+@keyframes story-in{from{opacity:0;transform:translateY(6px)}}
+@keyframes story-pulse{50%{box-shadow:0 0 0 6px #e8c48114}}
+@media(prefers-reduced-motion:reduce){.story-step,.story-step.active .story-icon{animation:none}}
+:root[data-view=chat] .story-step{grid-template-columns:48px 1fr;column-gap:18px;padding-bottom:20px}
+:root[data-view=chat] .story-icon{width:48px;height:48px}
+:root[data-view=chat] .story-icon svg{width:24px;height:24px}
+:root[data-view=chat] .story-step:not(:last-child):before{left:23.5px;top:48px}
+:root[data-view=chat] .story-body{padding-top:11px}
+:root[data-view=chat] .story-title{font-size:clamp(18px,2vw,23px)}
+:root[data-view=chat] .story-detail{font-size:15px}
+:root[data-view=chat] .story-image{max-width:460px}
+
+/* Demo bar (?demo only). */
+.demo-bar{position:fixed;left:0;right:0;margin:0 auto;width:max-content;bottom:14px;z-index:5;display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:6px;max-width:calc(100% - 24px);padding:7px;border:1px solid #ffffff1f;border-radius:14px;background:#0a1f2af2;box-shadow:0 14px 50px #0009;backdrop-filter:blur(8px)}
+.demo-title{font-size:10px;letter-spacing:1.6px;text-transform:uppercase;color:var(--gold);padding:0 8px}
+.demo-bar button{font-size:12px;padding:7px 11px}
+.demo-bar button[aria-pressed=true]{background:#e8c4811a;border-color:#e8c48170;color:var(--gold)}
+.demo-auto{margin-left:6px}
+:root.demo .conversation-scroll{padding-bottom:84px}

@@ -5,7 +5,8 @@
 set -euo pipefail
 source /opt/ros/noetic/setup.bash
 
-TOPICS="[/robot/pose, /boya/state, /robot_audio/playing, /navigation_feedback, /live/status, /live/conversation]"
+# Override with DASHBOARD_TOPICS="[...]" to change the list without rebuilding.
+TOPICS="${DASHBOARD_TOPICS:-[/robot/pose, /boya/state, /robot_audio/playing, /navigation_feedback, /live/status, /live/conversation, /camera/color/image_raw/compressed]}"
 # An empty list ("[]") switches rosbridge's filter off and allows everything,
 # so services and parameters get a pattern that matches nothing.
 NOTHING="[/masar_dashboard_none]"
