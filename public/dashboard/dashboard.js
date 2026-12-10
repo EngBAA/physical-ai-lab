@@ -986,7 +986,20 @@ if (demoMode) {
   import('./demo.js?v=story-live-20261210').then(demo => demo.start({applySnapshot, loadMap, getMap: () => map,
     resolve, zoneAt, zoneText}));
 }
-const remembered = demoMode ? null : savedConnection();
+// ?robot=ws://192.168.10.34:9090 connects a screen with nobody to fill in the dialog,
+// such as the display on the robot PC. Only the ROS bridge, which needs no token,
+// so no credential is ever put in a link.
+const linkedRobot = demoMode ? null : new URL(location.href).searchParams.get('robot');
+let linked = false;
+if (linkedRobot) {
+  try {
+    if (!isRosEndpoint(new URL(linkedRobot).href)) throw new Error('Only a ROS bridge address can be given in the link.');
+    $('endpoint').value = linkedRobot;
+    connect(linkedRobot, '', false);
+    linked = true;
+  } catch (error) { errorText(error.message); }
+}
+const remembered = demoMode || linked ? null : savedConnection();
 if (remembered) {
   // Credentials are scoped to this browser origin and their exact WS endpoint.
   // Validation in connect() also rejects insecure endpoints on HTTPS pages.
